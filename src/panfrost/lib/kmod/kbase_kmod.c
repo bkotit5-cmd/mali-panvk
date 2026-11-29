@@ -2324,7 +2324,11 @@ pan_kmod_kbase_get_flush_id(struct pan_kmod_dev *dev)
       return 0;
    }
 
-   __atomic_store_n(&kdev->latest_flush_ioctl, 1, __ATOMIC_RELAXED);
+   const int previous =
+      __atomic_exchange_n(&kdev->latest_flush_ioctl, 1, __ATOMIC_RELAXED);
+   if (previous == 0)
+      mesa_logi("kbase: READ_USER_PAGE for LATEST_FLUSH enabled (initial value=%u)",
+                req.out.val_lo);
    return req.out.val_lo;
 }
 
