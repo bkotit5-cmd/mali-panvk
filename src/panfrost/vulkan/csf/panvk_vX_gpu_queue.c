@@ -32,6 +32,16 @@
 #define MIN_CS_TRACEBUF_SIZE (512 * 1024)
 #define DEFAULT_CS_TRACEBUF_SIZE (2 * 1024 * 1024)
 
+#define PANVK_KBASE_PROFILE_WINDOW 120
+
+static uint64_t
+panvk_kbase_profile_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+}
+
 static void
 finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
 {
@@ -1548,12 +1558,20 @@ static VkResult
 panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *vk_submit)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const bool profile =
+      debug_get_num_option("PANVK_KBASE_PROFILE", 0) != 0 &&
+      !PANVK_DEBUG(SYNC) && !PANVK_DEBUG(TRACE);
+   const uint64_t profile_start = profile ? panvk_kbase_profile_now_ns() : 0;
+   uint64_t wait_path_ns = 0, cpu_wait_ns = 0, bc_refresh_ns = 0;
+   uint64_t build_ns = 0, flush_ns = 0, submit_ns = 0, post_ns = 0;
+   bool used_cpu_wait = false, used_csf_wait = false;
 
    if (queue->kbase_lost || pan_kmod_kbase_csf_group_faulted(queue->kbase_group))
       return vk_queue_set_lost(&queue->vk, "kbase: the queue group faulted");
 
    uint64_t wait_seq = 0;
    if (vk_submit->wait_count) {
+      const uint64_t wait_start = profile ? panvk_kbase_profile_now_ns() : 0;
       uint32_t waits[vk_submit->wait_count];
       for (uint32_t i = 0; i < vk_submit->wait_count; i++)
          waits[i] = vk_sync_as_drm_syncobj(vk_submit->waits[i].sync)->syncobj;
@@ -1577,16 +1595,30 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       }
 
       /* Signaled by our own earlier submissions: the rings wait for them on the GPU. */
-      if (!pan_kmod_kbase_sync_csf_wait_seq(waits, vk_submit->wait_count, queue->kbase_group,
-                                            &wait_seq))
+      if (pan_kmod_kbase_sync_csf_wait_seq(waits, vk_submit->wait_count,
+                                           queue->kbase_group, &wait_seq)) {
+         used_csf_wait = true;
+      } else {
+         used_cpu_wait = true;
+         const uint64_t cpu_wait_start =
+            profile ? panvk_kbase_profile_now_ns() : 0;
          dev->vk.sync->wait(dev->vk.sync, waits, vk_submit->wait_count, INT64_MAX,
                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+         if (profile)
+            cpu_wait_ns = panvk_kbase_profile_now_ns() - cpu_wait_start;
+      }
+      if (profile)
+         wait_path_ns = panvk_kbase_profile_now_ns() - wait_start;
    }
 
    /* Linear images of emulated BC formats first, from what the host may have written into them
     * since (panvk_bc_emu.h). Held until the submission has its sequence number. */
+   const uint64_t bc_refresh_start =
+      profile ? panvk_kbase_profile_now_ns() : 0;
    struct panvk_cmd_buffer *refresh =
       vk_submit->command_buffer_count ? panvk_per_arch(bc_emu_refresh_begin)(dev) : NULL;
+   if (profile)
+      bc_refresh_ns = panvk_kbase_profile_now_ns() - bc_refresh_start;
    const uint32_t nr_cmdbufs = vk_submit->command_buffer_count + (refresh ? 1 : 0);
    struct panvk_cmd_buffer *cmdbufs[nr_cmdbufs ? nr_cmdbufs : 1];
    if (refresh)
@@ -1595,7 +1627,9 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       cmdbufs[i + (refresh ? 1 : 0)] =
          container_of(vk_submit->command_buffers[i], struct panvk_cmd_buffer, vk);
 
+   const uint64_t build_start = profile ? panvk_kbase_profile_now_ns() : 0;
    const unsigned max_calls = PANVK_SUBQUEUE_COUNT * (1 + nr_cmdbufs);
+   uint32_t calls_by_subqueue[PANVK_SUBQUEUE_COUNT] = {0};
    struct pan_kmod_kbase_cs_call *calls = malloc(max_calls * sizeof(*calls));
    struct panvk_kbase_csf_done *d =
       malloc(sizeof(*d) + vk_submit->signal_count * sizeof(uint32_t));
@@ -1621,6 +1655,7 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
             .size = subq->req_resource.cs_buffer_size,
             .addr = subq->req_resource.cs_buffer_addr,
          };
+         calls_by_subqueue[j]++;
          subq->req_resource.mask = get_resource_mask(j);
       }
    }
@@ -1637,6 +1672,7 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
             .size = cs_root_chunk_size(b),
             .addr = cs_root_chunk_gpu_addr(b),
          };
+         calls_by_subqueue[j]++;
       }
    }
 
@@ -1645,14 +1681,24 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
    for (uint32_t i = 0; i < vk_submit->signal_count; i++)
       d->signals[i] = vk_sync_as_drm_syncobj(vk_submit->signals[i].sync)->syncobj;
 
+   if (profile)
+      build_ns = panvk_kbase_profile_now_ns() - build_start;
+
    /* Before submitting: the completion may run before the submit even returns. */
    pan_kmod_kbase_sync_submitted(d->signals, d->nr_signals);
+   const uint64_t flush_start = profile ? panvk_kbase_profile_now_ns() : 0;
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+   if (profile)
+      flush_ns = panvk_kbase_profile_now_ns() - flush_start;
 
+   const uint64_t submit_start = profile ? panvk_kbase_profile_now_ns() : 0;
    const uint64_t seq =
       pan_kmod_kbase_csf_submit(queue->kbase_group, calls, nr_calls,
                                 BITFIELD_MASK(PANVK_SUBQUEUE_COUNT), wait_seq,
                                 panvk_kbase_csf_done, d);
+   if (profile)
+      submit_ns = panvk_kbase_profile_now_ns() - submit_start;
+   const uint64_t post_start = profile ? panvk_kbase_profile_now_ns() : 0;
    free(calls);
    if (refresh)
       panvk_per_arch(bc_emu_refresh_end)(dev, refresh, queue->kbase_group, seq);
@@ -1677,6 +1723,9 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       }
    }
 
+   if (profile)
+      post_ns = panvk_kbase_profile_now_ns() - post_start;
+
    if (PANVK_DEBUG(SYNC) || PANVK_DEBUG(TRACE)) {
       /* Tracing a submission that never completes still shows what it ran. */
       struct timespec ts;
@@ -1691,6 +1740,59 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       if (PANVK_DEBUG(TRACE))
          panvk_queue_kbase_decode(queue, vk_submit);
       return panvk_per_arch(gpu_queue_check_status)(&queue->vk);
+   }
+
+   if (profile) {
+      const uint64_t total_ns = panvk_kbase_profile_now_ns() - profile_start;
+      struct panvk_kbase_profile *p = &queue->kbase_profile;
+
+      p->submits++;
+      p->cpu_wait_submits += used_cpu_wait;
+      p->csf_wait_submits += used_csf_wait;
+      p->wait_path_ns += wait_path_ns;
+      p->cpu_wait_ns += cpu_wait_ns;
+      p->bc_refresh_ns += bc_refresh_ns;
+      p->build_ns += build_ns;
+      p->flush_ns += flush_ns;
+      p->submit_ns += submit_ns;
+      p->post_ns += post_ns;
+      p->total_ns += total_ns;
+      p->command_buffers += vk_submit->command_buffer_count;
+      p->calls += nr_calls;
+      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+         p->calls_by_subqueue[i] += calls_by_subqueue[i];
+
+      p->max_wait_path_ns = MAX2(p->max_wait_path_ns, wait_path_ns);
+      p->max_cpu_wait_ns = MAX2(p->max_cpu_wait_ns, cpu_wait_ns);
+      p->max_build_ns = MAX2(p->max_build_ns, build_ns);
+      p->max_submit_ns = MAX2(p->max_submit_ns, submit_ns);
+      p->max_total_ns = MAX2(p->max_total_ns, total_ns);
+
+      if (p->submits >= PANVK_KBASE_PROFILE_WINDOW) {
+         const uint64_t n = p->submits;
+         mesa_logi("PanVK KBase CSF profile (%" PRIu64
+                   " submits): wait-path=%" PRIu64 "/%" PRIu64
+                   " us avg/max, CPU-wait=%" PRIu64 "/%" PRIu64
+                   " us avg/max (%" PRIu64 " submits), CSF-wait=%" PRIu64
+                   "; BC-refresh=%" PRIu64 ", build=%" PRIu64
+                   ", flush=%" PRIu64 ", csf-submit=%" PRIu64
+                   ", post=%" PRIu64 ", total=%" PRIu64
+                   " us avg; total-max=%" PRIu64
+                   " us; avg cmdbufs=%" PRIu64 ", calls=%" PRIu64
+                   " [VT=%" PRIu64 ", FRAG=%" PRIu64 ", COMPUTE=%" PRIu64 "]",
+                   n, p->wait_path_ns / n / 1000,
+                   p->max_wait_path_ns / 1000,
+                   p->cpu_wait_ns / n / 1000, p->max_cpu_wait_ns / 1000,
+                   p->cpu_wait_submits, p->csf_wait_submits,
+                   p->bc_refresh_ns / n / 1000, p->build_ns / n / 1000,
+                   p->flush_ns / n / 1000, p->submit_ns / n / 1000,
+                   p->post_ns / n / 1000, p->total_ns / n / 1000,
+                   p->max_total_ns / 1000, p->command_buffers / n,
+                   p->calls / n, p->calls_by_subqueue[PANVK_SUBQUEUE_VERTEX_TILER] / n,
+                   p->calls_by_subqueue[PANVK_SUBQUEUE_FRAGMENT] / n,
+                   p->calls_by_subqueue[PANVK_SUBQUEUE_COMPUTE] / n);
+         *p = (struct panvk_kbase_profile){0};
+      }
    }
 
    return VK_SUCCESS;
