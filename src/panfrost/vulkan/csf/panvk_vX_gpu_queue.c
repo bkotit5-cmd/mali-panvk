@@ -1549,10 +1549,11 @@ panvk_kbase_csf_done(void *data, bool ok)
 /*
  * kbase CSF: the command streams of every command buffer go into the subqueues' rings through
  * the kmod (pan_kmod_kbase_csf_submit), which also appends a completion signal on all three
- * subqueues, so the submission completes when all of the queue's earlier work has too. Waits
- * are done here, on the CPU, to completion: kbase has no syncobj the firmware could wait on,
- * and a wait that only saw the signal submitted could let this submission's subqueues run
- * alongside the producer's remaining ones.
+ * subqueues, so the submission completes when all of the queue's earlier work has too.
+ *
+ * Waits signaled by earlier submissions in this queue group can become CSF ring wait sequences.
+ * Other syncobjs cannot be waited on by the firmware and must be waited on by the CPU before
+ * submitting, so a consumer cannot run alongside the producer's remaining work.
  */
 static VkResult
 panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *vk_submit)
