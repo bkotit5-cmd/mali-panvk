@@ -781,12 +781,17 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    if (!bo)
       return NULL;
 
-   /* CPU and GPU read/write, SAME_VA. Not COHERENT_LOCAL: that is a property of memory kbase
-    * allocates, and an import is the exporter's. */
+   /* CPU and GPU read/write. On CSF devices using ACE-Lite coherency, SAME_VA can
+    * request an incompatible GPU shareability mode for imported dma-bufs and cause
+    * GPU_SHAREABILITY_FAULT (exception 0x88). Match the proprietary driver's import flags.
+    * Keep the existing SAME_VA path unchanged for Job Manager devices. */
    int dmabuf = fd;
    union kbase_ioctl_mem_import req;
    memset(&req, 0, sizeof(req));
-   req.in.flags = 0xfull | BASE_MEM_SAME_VA;
+   if (kbase_dev->csf)
+      req.in.flags = 0xfull | BASE_MEM_COHERENT_LOCAL;
+   else
+      req.in.flags = 0xfull | BASE_MEM_SAME_VA;
    req.in.phandle = (uint64_t)(uintptr_t)&dmabuf;
    req.in.type = BASE_MEM_IMPORT_TYPE_UMM;
    static bool import_40;
