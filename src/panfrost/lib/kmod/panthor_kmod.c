@@ -1419,9 +1419,9 @@ panthor_kmod_vm_sync_unlock(struct pan_kmod_vm *vm, uint64_t new_sync_point)
 uint32_t
 panthor_kmod_get_flush_id(const struct pan_kmod_dev *dev)
 {
-   /* kbase: no LATEST_FLUSH page is mapped, and flush ID 0 always flushes. */
+   /* KBase has no DRM MMIO page; read LATEST_FLUSH through its CSF ioctl instead. */
    if (pan_kmod_dev_is_kbase(dev))
-      return 0;
+      return pan_kmod_kbase_get_flush_id((struct pan_kmod_dev *)dev);
 
    struct panthor_kmod_dev *panthor_dev =
       container_of(dev, struct panthor_kmod_dev, base);
