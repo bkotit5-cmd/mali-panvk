@@ -103,6 +103,20 @@ struct kbase_ioctl_mem_exec_init {
 #define KBASE_IOCTL_VERSION_CHECK _IOWR(KBASE_IOCTL_TYPE, 0, struct kbase_ioctl_version_check)
 #define KBASE_IOCTL_CSF_VERSION_CHECK                                                             \
    _IOWR(KBASE_IOCTL_TYPE, 52, struct kbase_ioctl_version_check)
+
+/* CSF USER page: offset 0 is LATEST_FLUSH. KBase reads it under hwaccess_lock. */
+union kbase_ioctl_read_user_page {
+   struct {
+      uint32_t offset;
+      uint32_t padding;
+   } in;
+   struct {
+      uint32_t val_lo;
+      uint32_t val_hi;
+   } out;
+};
+#define KBASE_IOCTL_READ_USER_PAGE \
+   _IOWR(KBASE_IOCTL_TYPE, 60, union kbase_ioctl_read_user_page)
 #define KBASE_IOCTL_SET_FLAGS     _IOW(KBASE_IOCTL_TYPE, 1, struct kbase_ioctl_set_flags)
 #define KBASE_IOCTL_GET_GPUPROPS  _IOW(KBASE_IOCTL_TYPE, 3, struct kbase_ioctl_get_gpuprops)
 #define KBASE_IOCTL_MEM_ALLOC     _IOWR(KBASE_IOCTL_TYPE, 5, union kbase_ioctl_mem_alloc)
@@ -285,6 +299,8 @@ struct kbase_kmod_dev {
    uint32_t js0_features;
    /* CSF: queue groups instead of job atoms (kbase UAPI 1.x). */
    bool csf;
+   /* READ_USER_PAGE ioctl state: 0 unknown, 1 supported, -1 unavailable. */
+   int latest_flush_ioctl;
    struct drm_panthor_csif_info csif;
    struct kbase_csf_dev *csfq;
 };
@@ -2282,6 +2298,36 @@ cs_ins(unsigned op, uint64_t bits)
    return ((uint64_t)op << 56) | bits;
 }
 
+/* Read the same LATEST_FLUSH value Panthor gets from its user MMIO page. Passing this
+ * value to FLUSH_CACHE2 lets the GPU elide a global clean+invalidate when no newer
+ * flush has happened. Older vendor kernels may not implement READ_USER_PAGE; zero
+ * retains the conservative "always flush" behavior on those kernels.
+ */
+uint32_t
+pan_kmod_kbase_get_flush_id(struct pan_kmod_dev *dev)
+{
+   struct kbase_kmod_dev *kdev = container_of(dev, struct kbase_kmod_dev, base);
+
+   if (!kdev->csf || __atomic_load_n(&kdev->latest_flush_ioctl, __ATOMIC_RELAXED) < 0)
+      return 0;
+
+   union kbase_ioctl_read_user_page req = {
+      .in = {.offset = 0, .padding = 0},
+   };
+   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_READ_USER_PAGE, &req)) {
+      const int err = errno;
+      const int previous =
+         __atomic_exchange_n(&kdev->latest_flush_ioctl, -1, __ATOMIC_RELAXED);
+      if (previous >= 0)
+         mesa_logi("kbase: READ_USER_PAGE for LATEST_FLUSH unavailable (err=%d); "
+                   "keeping unconditional cache flushes", err);
+      return 0;
+   }
+
+   __atomic_store_n(&kdev->latest_flush_ioctl, 1, __ATOMIC_RELAXED);
+   return req.out.val_lo;
+}
+
 bool
 pan_kmod_kbase_is_csf(const struct pan_kmod_dev *dev)
 {
@@ -2753,6 +2799,7 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
    struct kbase_csf_dev *c = kdev->csfq;
    const unsigned K = kdev->csif.cs_reg_count - 4;
    const uint64_t A = (uint64_t)K, V = (uint64_t)K + 2;
+   const uint32_t latest_flush = pan_kmod_kbase_get_flush_id(&kdev->base);
 
    uint32_t mask = signal_queue_mask;
    for (unsigned i = 0; i < nr_calls; i++)
@@ -2800,7 +2847,7 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
       struct kbase_csf_ring *r = &g->ring[calls[i].queue];
       if (!kbase_csf_ring_reserve(g, r, 6 * 8))
          return 0;
-      kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
+      kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, (V << 48) | latest_flush));
       kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
                                (V << 40) | (2u << 8) | (3u << 4) | 3u)); /* clean+inv, slot 0 */
       kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | calls[i].addr));
