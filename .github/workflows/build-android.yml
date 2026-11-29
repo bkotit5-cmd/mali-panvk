@@ -56,6 +56,7 @@ jobs:
             python3-yaml \
             glslang-tools \
             spirv-tools \
+            spirv-tools-dev \
             unzip \
             zip
           echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
@@ -82,6 +83,11 @@ jobs:
           ninja --version
           glslangValidator --version
           spirv-as --version
+
+          # The Ubuntu package is split: spirv-tools supplies command-line
+          # utilities, while spirv-tools-dev supplies SPIRV-Tools.pc and
+          # development metadata consumed by Mesa's Meson dependency().
+          pkg-config --modversion SPIRV-Tools
 
           # Mesa's Meson configuration requires LLVMSPIRVLib to match LLVM's
           # major and minor versions. Fail here with a clear diagnostic if
