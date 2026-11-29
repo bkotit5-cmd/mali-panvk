@@ -1,0 +1,132 @@
+name: Build PanVK Android
+
+run-name: Build PanVK (${{ inputs.ref }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch to build
+        required: true
+        type: choice
+        default: test/g720-csf-dmabuf
+        options:
+          - test/g720-csf-dmabuf
+          - test/g720-csf-syncobj
+          - test/g720-csf-combined
+          - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: panvk-android-build-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-android:
+    name: Build arm64 Android Vulkan driver
+    runs-on: ubuntu-26.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang-21 \
+            llvm-21-dev \
+            llvm-21-tools \
+            libclang-21-dev \
+            libclc-21-dev \
+            libllvmspirvlib-21-dev \
+            meson \
+            ninja-build \
+            pkg-config \
+            python3 \
+            python3-mako \
+            python3-packaging \
+            python3-yaml \
+            glslang-tools \
+            unzip \
+            zip
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK r29
+        run: |
+          sdkmanager "ndk;29.0.14206865"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/ndk/29.0.14206865"
+
+      - name: Verify toolchain
+        run: |
+          set -eux
+          clang-21 --version
+          llvm-config-21 --version
+          meson --version
+          ninja --version
+          glslangValidator --version
+          test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
+
+      - name: Build driver and package ZIP
+        env:
+          GRALLOC: "1"
+        run: |
+          set -eux
+          ./build.sh "$ANDROID_NDK_HOME"
+
+      - name: Create checksums and build information
+        id: package-info
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(dist/*.zip)
+          if [ "${#packages[@]}" -ne 1 ]; then
+            echo "Expected exactly one driver ZIP in dist/, found ${#packages[@]}" >&2
+            ls -lah dist/ || true
+            exit 1
+          fi
+
+          sha256sum "${packages[0]}" > dist/SHA256SUMS.txt
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          SAFE_REF='${{ inputs.ref }}'
+          SAFE_REF="$(printf '%s' "$SAFE_REF" | tr '/' '-')"
+          ARTIFACT_NAME="panvk-android-${SAFE_REF}-${SHORT_SHA}"
+          echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "Selected branch: ${{ inputs.ref }}"
+            echo "Commit: $(git rev-parse HEAD)"
+            echo "Mesa version: $(cat VERSION)"
+            echo "Android NDK: 29.0.14206865"
+            echo "Host LLVM: $(llvm-config-21 --version)"
+            echo "Target: aarch64 Android API 31"
+            echo "Gralloc backend: enabled"
+            echo "Package: $(basename "${packages[0]}")"
+          } > dist/BUILD-INFO.txt
+
+          cat dist/BUILD-INFO.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload driver ZIP and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package-info.outputs.artifact_name }}
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            dist/BUILD-INFO.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
