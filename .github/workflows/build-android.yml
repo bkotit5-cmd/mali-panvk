@@ -60,7 +60,11 @@ jobs:
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          # The build only needs sdkmanager to install the NDK; do not request
+          # the removed legacy "tools" package or unnecessary platform-tools.
+          packages: ''
 
       - name: Install Android NDK r29
         run: |
