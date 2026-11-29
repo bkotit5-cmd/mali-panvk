@@ -2316,11 +2316,16 @@ pan_kmod_kbase_get_flush_id(struct pan_kmod_dev *dev)
    };
    if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_READ_USER_PAGE, &req)) {
       const int err = errno;
-      const int previous =
-         __atomic_exchange_n(&kdev->latest_flush_ioctl, -1, __ATOMIC_RELAXED);
-      if (previous >= 0)
-         mesa_logi("kbase: READ_USER_PAGE for LATEST_FLUSH unavailable (err=%d); "
-                   "keeping unconditional cache flushes", err);
+      if (err == ENOTTY || err == EINVAL || err == ENOSYS) {
+         int expected = 0;
+         if (__atomic_compare_exchange_n(&kdev->latest_flush_ioctl, &expected, -1, false,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            mesa_logi("kbase: READ_USER_PAGE for LATEST_FLUSH unavailable (err=%d); "
+                      "keeping unconditional cache flushes", err);
+      } else {
+         mesa_loge("kbase: READ_USER_PAGE for LATEST_FLUSH failed (err=%d); "
+                   "forcing a cache flush for this submission", err);
+      }
       return 0;
    }
 
