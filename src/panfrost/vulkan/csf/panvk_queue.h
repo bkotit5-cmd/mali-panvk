@@ -76,6 +76,28 @@ struct panvk_desc_ringbuf {
    } addr;
 };
 
+struct panvk_kbase_profile {
+   uint64_t submits;
+   uint64_t cpu_wait_submits;
+   uint64_t csf_wait_submits;
+   uint64_t wait_path_ns;
+   uint64_t cpu_wait_ns;
+   uint64_t bc_refresh_ns;
+   uint64_t build_ns;
+   uint64_t flush_ns;
+   uint64_t submit_ns;
+   uint64_t post_ns;
+   uint64_t total_ns;
+   uint64_t max_wait_path_ns;
+   uint64_t max_cpu_wait_ns;
+   uint64_t max_build_ns;
+   uint64_t max_submit_ns;
+   uint64_t max_total_ns;
+   uint64_t command_buffers;
+   uint64_t calls;
+   uint64_t calls_by_subqueue[PANVK_SUBQUEUE_COUNT];
+};
+
 struct panvk_gpu_queue {
    struct vk_queue vk;
 
@@ -96,6 +118,9 @@ struct panvk_gpu_queue {
    } utrace;
 
    struct panvk_subqueue subqueues[PANVK_SUBQUEUE_COUNT];
+
+   /* Optional, low-frequency CPU-side timings for the KBase CSF submit path. */
+   struct panvk_kbase_profile kbase_profile;
 };
 
 VK_DEFINE_HANDLE_CASTS(panvk_gpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
