@@ -1,8 +1,11 @@
 name: Build PanVK Android
 
-run-name: Build PanVK (${{ inputs.ref }})
+run-name: Build PanVK (${{ inputs.ref || github.ref_name }})
 
 on:
+  push:
+    branches:
+      - perf/g720-csf-submit-profiling
   workflow_dispatch:
     inputs:
       ref:
@@ -14,13 +17,14 @@ on:
           - test/g720-csf-dmabuf
           - test/g720-csf-syncobj
           - test/g720-csf-combined
+          - perf/g720-csf-submit-profiling
           - main
 
 permissions:
   contents: read
 
 concurrency:
-  group: panvk-android-build-${{ inputs.ref }}
+  group: panvk-android-build-${{ inputs.ref || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -33,7 +37,7 @@ jobs:
       - name: Checkout selected branch
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.ref_name }}
           fetch-depth: 0
 
       - name: Install build dependencies
@@ -137,13 +141,13 @@ jobs:
 
           sha256sum "${packages[0]}" > dist/SHA256SUMS.txt
           SHORT_SHA="$(git rev-parse --short HEAD)"
-          SAFE_REF='${{ inputs.ref }}'
+          SAFE_REF='${{ inputs.ref || github.ref_name }}'
           SAFE_REF="$(printf '%s' "$SAFE_REF" | tr '/' '-')"
           ARTIFACT_NAME="panvk-android-${SAFE_REF}-${SHORT_SHA}"
           echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
 
           {
-            echo "Selected branch: ${{ inputs.ref }}"
+            echo "Selected branch: ${{ inputs.ref || github.ref_name }}"
             echo "Commit: $(git rev-parse HEAD)"
             echo "Mesa version: $(cat VERSION)"
             echo "Android NDK: 29.0.14206865"
