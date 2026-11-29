@@ -100,8 +100,8 @@ jobs:
 
           sha256sum "${packages[0]}" > dist/SHA256SUMS.txt
           SHORT_SHA="$(git rev-parse --short HEAD)"
-          SAFE_REF="${{ inputs.ref }}"
-          SAFE_REF="${SAFE_REF//\//-}"
+          SAFE_REF='${{ inputs.ref }}'
+          SAFE_REF="$(printf '%s' "$SAFE_REF" | tr '/' '-')"
           ARTIFACT_NAME="panvk-android-${SAFE_REF}-${SHORT_SHA}"
           echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
 
