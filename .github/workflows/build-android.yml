@@ -41,12 +41,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
-            clang-21 \
-            llvm-21-dev \
-            llvm-21-tools \
-            libclang-21-dev \
-            libclc-21-dev \
-            libllvmspirvlib-21-dev \
+            clang-22 \
+            llvm-22-dev \
+            llvm-22-tools \
+            libclang-22-dev \
+            libclc-22-dev \
+            libllvmspirvlib-22-dev \
             meson \
             ninja-build \
             pkg-config \
@@ -55,9 +55,10 @@ jobs:
             python3-packaging \
             python3-yaml \
             glslang-tools \
+            spirv-tools \
             unzip \
             zip
-          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -75,11 +76,37 @@ jobs:
       - name: Verify toolchain
         run: |
           set -eux
-          clang-21 --version
-          llvm-config-21 --version
+          clang-22 --version
+          llvm-config --version
           meson --version
           ninja --version
           glslangValidator --version
+          spirv-as --version
+
+          # Mesa's Meson configuration requires LLVMSPIRVLib to match LLVM's
+          # major and minor versions. Fail here with a clear diagnostic if
+          # Ubuntu ever resolves an incompatible package combination.
+          LLVM_VERSION="$(llvm-config --version)"
+          SPIRV_VERSION="$(pkg-config --modversion LLVMSPIRVLib)"
+          python3 - "$LLVM_VERSION" "$SPIRV_VERSION" <<'PY'
+          import sys
+
+          def major_minor(value):
+              parts = value.split(".")
+              if len(parts) < 2 or not all(part.isdigit() for part in parts[:2]):
+                  raise SystemExit(f"Cannot parse version: {value}")
+              return tuple(int(part) for part in parts[:2])
+
+          llvm = major_minor(sys.argv[1])
+          spirv = major_minor(sys.argv[2])
+          print(f"LLVM {sys.argv[1]} / LLVMSPIRVLib {sys.argv[2]}")
+          if llvm != spirv:
+              raise SystemExit(
+                  "Incompatible LLVM/SPIR-V Translator versions: "
+                  f"{llvm[0]}.{llvm[1]} != {spirv[0]}.{spirv[1]}"
+              )
+          PY
+
           test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang"
 
       - name: Build driver and package ZIP
@@ -114,7 +141,7 @@ jobs:
             echo "Commit: $(git rev-parse HEAD)"
             echo "Mesa version: $(cat VERSION)"
             echo "Android NDK: 29.0.14206865"
-            echo "Host LLVM: $(llvm-config-21 --version)"
+            echo "Host LLVM: $(llvm-config --version)"
             echo "Target: aarch64 Android API 31"
             echo "Gralloc backend: enabled"
             echo "Package: $(basename "${packages[0]}")"
